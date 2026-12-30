@@ -8,7 +8,7 @@ Input (job["input"]):
     {"op": "warm", "preload": true}                 wait until ready (and load the edit model), return timings
     {"op": "edit", "images": [b64, ...], "steps": [step, ...], "seed": 42, "megapixels": 1.0}
 step:
-    {"kind": "qwen", "prompt": "...", "refs": ["prev" | 0 | 1 | 2, ...]}   Qwen-Image-Edit-2511 (1-3 refs)
+    {"kind": "qwen", "prompt": "...", "refs": ["prev" | 0 | 1 | 2, ...], "denoise": 1.0}   Qwen-Image-Edit-2511
     {"kind": "tryon", "person": "prev" | 0, "garment": 1, "category": "tops" | "bottoms" | "one-pieces"}
     {"kind": "upscale", "ref": "prev" | 0}                                   2x Real-ESRGAN
     {"kind": "body", "ref": "prev" | 0, "deltas": {"chest": 1, "waist": -1, ...}, "k": 0.04}
@@ -114,7 +114,7 @@ def _to_input(im) -> str:
     return name
 
 
-def _qwen_graph(inputs: list[str], prompt: str, seed: int, mp: float) -> dict:
+def _qwen_graph(inputs: list[str], prompt: str, seed: int, mp: float, denoise: float = 1.0) -> dict:
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "qwen_image", "device": "default"}},
@@ -137,7 +137,7 @@ def _qwen_graph(inputs: list[str], prompt: str, seed: int, mp: float) -> dict:
     g["40"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["3", 0]}}
     g["41"] = {"class_type": "KSampler", "inputs": {"model": ["6", 0], "seed": seed, "steps": 4, "cfg": 1.0,
                                                     "sampler_name": "euler", "scheduler": "simple", "positive": ["32", 0],
-                                                    "negative": ["33", 0], "latent_image": ["40", 0], "denoise": 1.0}}
+                                                    "negative": ["33", 0], "latent_image": ["40", 0], "denoise": denoise}}
     g["42"] = {"class_type": "VAEDecode", "inputs": {"samples": ["41", 0], "vae": ["3", 0]}}
     g["43"] = {"class_type": "SaveImage", "inputs": {"images": ["42", 0], "filename_prefix": "studio"}}
     return g
@@ -346,7 +346,8 @@ def handler(job):
         if kind == "qwen":
             refs = step.get("refs") or ["prev"]
             names = [_to_input(_pick(r, photos, prev)) for r in refs[:3]]
-            prev = _run_graph(_qwen_graph(names, str(step.get("prompt") or "")[:2000], seed + i, mp))
+            den = min(max(float(step.get("denoise") or 1.0), 0.2), 1.0)  # < 1: a light touch-up that keeps the layout
+            prev = _run_graph(_qwen_graph(names, str(step.get("prompt") or "")[:2000], seed + i, mp, den))
             for n in names:
                 try:
                     os.remove(os.path.join(COMFY_DIR, "input", n))
