@@ -11,6 +11,9 @@ step:
     {"kind": "qwen", "prompt": "...", "refs": ["prev" | 0 | 1 | 2, ...]}   Qwen-Image-Edit-2511 (1-3 refs)
     {"kind": "tryon", "person": "prev" | 0, "garment": 1, "category": "tops" | "bottoms" | "one-pieces"}
     {"kind": "upscale", "ref": "prev" | 0}                                   2x Real-ESRGAN
+    {"kind": "body", "ref": "prev" | 0, "deltas": {"chest": 1, "waist": -1, ...}, "k": 0.04}
+        segmentation-guided horizontal reshape (face and head rows never move); deltas are size
+        steps per area (chest/bust, waist, hips, thighs), clamped to -2..+3
 "prev" is the previous step's result (or the first photo for the first step).
 Output: {"image": b64 JPEG, "width", "height", "timings": [...], "boot_s"}
 """
@@ -26,7 +29,10 @@ import time
 import urllib.request
 import uuid
 
-import runpod
+try:
+    import runpod
+except ImportError:  # unit tests import the pure warp helpers without the runtime
+    runpod = None
 
 COMFY = "http://127.0.0.1:8188"
 COMFY_DIR = os.environ.get("COMFY_DIR", "/comfyui")
@@ -207,6 +213,105 @@ def _preload() -> float | None:
     return round(time.time() - t0, 1)
 
 
+# --- body shape (T-0603) ------------------------------------------------------------------------
+# A human-parser-guided horizontal reshape: each image row is widened or narrowed about the body's
+# centre line, by an amount that follows smooth bands at chest, waist, hips and thighs. The face and
+# head rows never move; the background beside the body follows smoothly and is tidied by the Qwen
+# pass that follows. Pure numpy (+ OpenCV remap), so it is unit-tested without a GPU.
+
+BODY_MIN, BODY_MAX = -2, 3
+_BODY_LABELS = (3, 4, 5, 6, 7, 10, 14, 16)        # top dress skirt pants belt scarf legs torso
+_HEAD_LABELS = (1, 2, 9, 11)                       # face hair hat glasses
+# band centre below the chin, in head heights, and width (sigma) in head heights
+_BANDS = {"chest": (0.75, 0.45), "waist": (1.75, 0.4), "hips": (2.35, 0.4), "thighs": (3.1, 0.55)}
+_BANDS["bust"] = _BANDS["chest"]
+_parser = None
+
+
+def body_profile(seg, deltas: dict, k: float = 0.04):
+    """Per-row scale factor (len H) from a label map and size-step deltas. Head rows stay 1.0."""
+    import numpy as np
+
+    h = seg.shape[0]
+    face_rows = np.where((seg == 1).any(axis=1))[0]
+    head_rows = np.where(np.isin(seg, _HEAD_LABELS).any(axis=1))[0]
+    body_rows = np.where(np.isin(seg, _BODY_LABELS).any(axis=1))[0]
+    if len(body_rows) == 0:
+        return np.ones(h)
+    if len(face_rows):
+        chin = int(face_rows.max())
+        head_h = max(8.0, (chin - (head_rows.min() if len(head_rows) else face_rows.min())) * 0.95)
+    else:  # no face in shot: treat the top of the body as the chin, head height from body height
+        chin = int(body_rows.min())
+        head_h = max(8.0, (body_rows.max() - body_rows.min()) / 6.5)
+    y = np.arange(h, dtype=float)
+    amount = np.zeros(h)
+    for area, steps in (deltas or {}).items():
+        if area not in _BANDS:
+            continue
+        steps = max(BODY_MIN, min(BODY_MAX, float(steps)))
+        mu, sig = _BANDS[area]
+        amount += steps * np.exp(-0.5 * ((y - (chin + mu * head_h)) / (sig * head_h)) ** 2)
+    amount = np.clip(amount, BODY_MIN, BODY_MAX)
+    neck = np.clip((y - chin) / (0.35 * head_h), 0, 1)      # 0 at the chin, 1 just below the neck
+    return 1.0 + k * amount * neck
+
+
+def body_map(seg, scale):
+    """OpenCV remap grids (map_x, map_y) for a per-row scale about the body's centre line."""
+    import numpy as np
+
+    h, w = seg.shape
+    body = np.isin(seg, _BODY_LABELS)
+    cx = np.full(h, np.nan)
+    half = np.full(h, np.nan)
+    for r in np.where(body.any(axis=1))[0]:
+        xs = np.where(body[r])[0]
+        cx[r], half[r] = (xs[0] + xs[-1]) / 2.0, max(4.0, (xs[-1] - xs[0]) / 2.0)
+    ok = ~np.isnan(cx)
+    rows = np.arange(h)
+    if ok.sum() == 0:
+        cx[:], half[:] = w / 2, w / 4
+    else:
+        cx = np.interp(rows, rows[ok], cx[ok])
+        half = np.interp(rows, rows[ok], half[ok])
+    win = max(3, h // 40) | 1
+    kern = np.ones(win) / win
+    cx = np.convolve(np.pad(cx, win // 2, mode="edge"), kern, mode="valid")
+    half = np.convolve(np.pad(half, win // 2, mode="edge"), kern, mode="valid")
+    s = np.asarray(scale, dtype=float)[:, None]
+    hw = half[:, None]
+    margin = 0.9 * hw
+    xo = np.arange(w, dtype=float)[None, :]
+    e = np.abs(xo - cx[:, None])
+    sign = np.sign(xo - cx[:, None])
+    inner = e <= s * hw
+    a = (s - 1.0) * hw / margin                        # < 1 by construction (|s-1| <= 0.2)
+    taper = (e - (s - 1.0) * hw * (1.0 + hw / margin)) / (1.0 - a)
+    d = np.where(inner, e / s, np.where(e <= hw + margin, taper, e))
+    map_x = (cx[:, None] + sign * d).astype(np.float32)
+    map_y = np.repeat(np.arange(h, dtype=np.float32)[:, None], w, axis=1)
+    return map_x, map_y
+
+
+def _body_reshape(img, deltas: dict, k: float):
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    global _parser
+    with _fashn_lock:
+        if _parser is None:
+            from fashn_human_parser import FashnHumanParser
+
+            _parser = FashnHumanParser()
+        seg = _parser.predict(img)
+    arr = np.asarray(img)
+    map_x, map_y = body_map(seg, body_profile(seg, deltas, k))
+    out = cv2.remap(arr, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+    return Image.fromarray(out)
+
+
 def _pick(ref, photos: list, prev):
     if ref == "prev" or ref is None:
         return prev
@@ -234,7 +339,7 @@ def handler(job):
     timings = []
     for i, step in enumerate(steps):
         kind = step.get("kind")
-        need = ["fashn"] if kind == "tryon" else ["comfy_weights", "comfy_up"]
+        need = ["fashn"] if kind in ("tryon", "body") else ["comfy_weights", "comfy_up"]
         _wait_for(need, job)
         runpod.serverless.progress_update(job, json.dumps({"stage": "step", "step": i + 1, "of": len(steps), "kind": kind}))
         t0 = time.time()
@@ -250,6 +355,9 @@ def handler(job):
         elif kind == "tryon":
             prev = _tryon(_pick(step.get("person", "prev"), photos, prev), _pick(step.get("garment", 1), photos, prev),
                           str(step.get("category") or "tops"))
+        elif kind == "body":
+            k = min(max(float(step.get("k") or 0.04), 0.02), 0.06)
+            prev = _body_reshape(_pick(step.get("ref", "prev"), photos, prev), step.get("deltas") or {}, k)
         elif kind == "upscale":
             name = _to_input(_pick(step.get("ref", "prev"), photos, prev))
             prev = _run_graph(_upscale_graph(name))
