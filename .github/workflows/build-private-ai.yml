@@ -1,0 +1,59 @@
+# Builds the public private-AI worker image (T-0609) into ghcr.io. Open code + open weights only.
+# Source of truth: alanross192-cyber/alanlabs workers/private_ai/ (mirrored by image/publish.sh to
+# branch build-private-ai). No secrets other than the workflow's own GITHUB_TOKEN.
+name: build-private-ai
+on:
+  push:
+    branches: [build-private-ai]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency: {group: private-ai-image, cancel-in-progress: false}
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      IMAGE: ghcr.io/alanross192-cyber/alp-studio-worker
+      BASE: vllm/vllm-openai:v0.36.0
+      MODEL: Qwen/Qwen3.8-27B-FP8
+      MODEL_REV: c3a462cc3d38cf351f3b26cbd763469eeb74ef81
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools and registry login
+        run: |
+          curl -sSL https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz | sudo tar -xz -C /usr/local/bin crane
+          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "TAG=private-ai-$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - name: Free disk, Docker on /mnt
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup /usr/share/swift
+          sudo systemctl stop docker
+          echo '{"data-root":"/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+          sudo mkdir -p /mnt/docker /mnt/w && sudo chown "$USER" /mnt/w && sudo systemctl start docker
+          df -h / /mnt
+      - name: Base image into ghcr (blob copy, no recompress)
+        run: crane copy --platform linux/amd64 "$BASE" "$IMAGE:private-ai-base"
+      - name: Code layer
+        run: |
+          docker build --build-arg BASE="$IMAGE:private-ai-base" -t "$IMAGE:private-ai-code-$TAG" .
+          docker push "$IMAGE:private-ai-code-$TAG"
+          docker system prune -af >/dev/null
+      - name: Weights as layers
+        run: |
+          python3 -m pip install -q huggingface_hub safetensors
+          python3 -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          python3 -c "import os;from huggingface_hub import snapshot_download as s;s(repo_id=os.environ['MODEL'],revision=os.environ['MODEL_REV'],local_dir='/mnt/w/model')"
+          rm -rf /mnt/w/model/.cache
+          python3 weight_layers.py /mnt/w/model /mnt/w/layers --max-gb 3.8
+          ref="$IMAGE:private-ai-code-$TAG"
+          for t in /mnt/w/layers/*.tar; do
+            crane append -b "$ref" -f "$t" -t "$IMAGE:private-ai-wip-$TAG"
+            ref="$IMAGE:private-ai-wip-$TAG"; rm "$t"
+          done
+          crane tag "$ref" "$TAG"
+          crane tag "$ref" private-ai-latest
+          echo "image: $IMAGE:$TAG  digest: $(crane digest "$IMAGE:$TAG")"
+          crane manifest "$IMAGE:$TAG" | python3 -c "import sys,json;m=json.load(sys.stdin);L=m['layers'];print(len(L),'layers',round(sum(l['size'] for l in L)/1e9,1),'GB compressed, largest',round(max(l['size'] for l in L)/1e9,2),'GB')"
